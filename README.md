@@ -24,6 +24,66 @@ Needs the ESP32 board package and the **U8g2** library. Board: **ESP32 Dev Modul
 - Each sonic's **ECHO** must go through a **1k / 2k** voltage divider. It is 5 V and can damage the ESP32.
 - Power the OLED and the water sensor from **3.3 V**, and the sonics from **5 V**.
 
+## Breadboard cells
+
+Hold the breadboard with **row a nearest you** and column 1 on the left.
+
+- **Near blue / near red** = the rails beside row a (T- / T+)
+- **Far blue / far red** = the rails beside row j (B- / B+)
+- Any hole on the named rail works. Blue is ground. Far red is 5 V.
+
+Unplug USB before changing any wire.
+
+### ESP32 and power
+
+| Part | From | To |
+|---|---|---|
+| ESP32 | 3V3 pin in j30 | 5V pin in j48 |
+| Ground | f43 | Near blue |
+| Join the grounds | Near blue (T-23) | Far blue (B-23) |
+| 5 V | f48 | Far red (B+51) |
+| 3.3 V | h30 | a24 |
+
+USB-C points right, away from column 1. The other ESP32 pin row hangs off the board past row j; wires to it use female jumpers. The 9 V battery and MB102 are not connected.
+
+### Lamps
+
+| Lamp | Green | Yellow | Red | Ground |
+|---|---|---|---|---|
+| NW | a51 | a53 | a55 | Near blue |
+| SE | a52 | a54 | a56 | Near blue |
+| NE | a58 | a60 | a62 | Near blue |
+| SW | a59 | a61 | a63 | Near blue |
+
+| Color | NW + SE jumper | SE link | NE + SW jumper | SW link |
+|---|---|---|---|---|
+| Green | f38 to j51 | g51 to g52 | f41 to j58 | g58 to g59 |
+| Yellow | f39 to j53 | g53 to g54 | f42 to j60 | g60 to g61 |
+| Red | f40 to j55 | g55 to g56 | f44 to j62 | g62 to g63 |
+
+220 ohm resistors: row e to row f in columns 51-56 and 58-63.
+
+### Ultrasonic sensors
+
+| Part | Sonic 1 | Sonic 2 |
+|---|---|---|
+| VCC | Far red | Far red |
+| GND | Far blue | Far blue |
+| TRIG | ESP32 pin P5 | f37 |
+| ECHO | j16 | b28 |
+| 1k resistor | g16 to g20 | d28 to d32 |
+| 2k resistor | h20 to far blue | a32 to near blue |
+| Jumper to ESP32 | f20 to pin P18 | e32 to f36 |
+
+### Water level sensor and OLED
+
+| Water pin | Cell | OLED pin | Cell |
+|---|---|---|---|
+| + | c24 (3.3 V) | VCC | d24 (3.3 V) |
+| - | Near blue | GND | Near blue |
+| S | g34 | SDA | ESP32 pin P21 |
+| | | SCL | ESP32 pin P22 |
+
 ## Known limits
 
 - The lights run on a fixed timer. The sensors do not control them yet.
