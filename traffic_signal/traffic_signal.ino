@@ -263,6 +263,36 @@ void splash(bool one, bool two) {
   delay(400);
 }
 
+// Screensaver on OLED 1 after 15 s with no car: the start-up scene on a loop. The car drives laps and stops on red.
+const int IDLE_MS = 15000;
+unsigned long lastActive = 0;  // last time a car, flood or sensor fault was seen
+int carX[2] = {0, 60};
+
+void drawIdle(U8G2 &d, int n) {
+  const char *MSG[] = {"DRIVE SAFE!", "NO CARS YET...", "ROAD IS CLEAR", "zzz..."};
+  unsigned long t = millis();
+  int light = (t / 1000 + n) % 4;  // green, green, yellow, red
+  int c = light < 2 ? 2 : light == 2 ? 1 : 0;
+  d.clearBuffer();
+  d.drawRFrame(4, 4, 16, 40, 4);
+  for (int i = 0; i < 3; i++)
+    if (i == c) d.drawDisc(12, 12 + i * 12, 4);
+    else d.drawCircle(12, 12 + i * 12, 4);
+
+  d.setFont(u8g2_font_helvB12_tr);
+  center(d, "CATARMAN", 74, 26);
+  d.drawHLine(32, 31, 84);
+  d.setFont(u8g2_font_5x7_tr);
+  center(d, MSG[(t / 3000 + n) % 4], 74, 42);
+
+  d.drawHLine(0, 62, 128);  // road, with lane marks sliding past while the car moves
+  for (int x = 128 - carX[n] * 2 % 16; x > 0; x -= 16) d.drawHLine(x, 63, 6);
+  if (c != 0) carX[n] = (carX[n] + 3) % 140;  // stop on red
+  carIcon(d, carX[n], 52);
+  if (c != 0 && t / 400 % 8 == 0) d.drawStr(min(carX[n], 100), 50, "BEEP!");
+  d.sendBuffer();
+}
+
 bool present(TwoWire &w) {
   w.beginTransmission(0x3C);
   return w.endTransmission() == 0;
@@ -278,8 +308,11 @@ void refresh(int pct) {
   if (fresh[0] || fresh[1]) splash(fresh[0], fresh[1]);
   shown[0] = ok[0];
   shown[1] = ok[1];
-  if (ok[0]) drawSystem(pct);
-  if (ok[1]) drawSensors(pct);
+  // Screensaver only when nothing needs attention; a car, flood or sensor fault brings the monitor straight back
+  if (car[0] || car[1] || flooded || fault(0) || fault(1)) lastActive = millis();
+  bool idle = millis() - lastActive > IDLE_MS;
+  if (ok[0]) idle ? drawIdle(oled, 0) : drawSystem(pct);
+  if (ok[1]) drawSensors(pct);  // OLED 2 always shows live readings
 }
 
 void setup() {
