@@ -226,15 +226,41 @@ void drawSensors(int pct) {
   oled2.sendBuffer();
 }
 
-void splash(U8G2 &d, const char *subtitle) {
+// One frame of the start-up animation: a light goes red, yellow, green, the name types itself, and a car drives off
+void splashFrame(U8G2 &d, const char *subtitle, int f) {
+  const char *NAME = "CATARMAN";
+  char buf[24];
   d.clearBuffer();
-  d.setFont(u8g2_font_helvB14_tr);
-  center(d, "CATARMAN", 64, 30);
-  d.drawHLine(24, 37, 80);
+  d.drawRFrame(4, 4, 16, 40, 4);
+  for (int i = 0; i < 3; i++)
+    if (i == min(f / 5, 2)) d.drawDisc(12, 12 + i * 12, 4);
+    else d.drawCircle(12, 12 + i * 12, 4);
+
+  d.setFont(u8g2_font_helvB12_tr);
+  int x = 74 - d.getStrWidth(NAME) / 2;
+  snprintf(buf, sizeof buf, "%.*s", constrain(f - 8, 0, 8), NAME);
+  d.drawStr(x, 26, buf);
+  int line = constrain((f - 16) * 8, 0, 84);
+  d.drawHLine(74 - line / 2, 31, line);
   d.setFont(u8g2_font_5x7_tr);
-  center(d, subtitle, 64, 50);
+  snprintf(buf, sizeof buf, "%.*s", constrain(f - 18, 0, (int)strlen(subtitle)), subtitle);
+  d.drawStr(74 - d.getStrWidth(subtitle) / 2, 43, buf);
+
+  d.drawHLine(0, 62, 128);  // road
+  if (f >= 10) carIcon(d, (f - 10) * 5, 52);  // starts at x 0: U8g2 coordinates cannot be negative
   d.sendBuffer();
-  delay(1500);
+}
+
+// Plays the animation on both screens at once, about 2.5 s.
+// Frame number comes from the clock, so the slow software-I2C screen skips frames instead of slowing both down.
+void splash(bool one, bool two) {
+  unsigned long t0 = millis();
+  for (int f = 0; f <= 40; f = (millis() - t0) / 50) {
+    if (one) splashFrame(oled, "SYSTEM", f);
+    if (two) splashFrame(oled2, "SENSORS", f);
+    delay(10);
+  }
+  delay(400);
 }
 
 bool present(TwoWire &w) {
@@ -242,13 +268,18 @@ bool present(TwoWire &w) {
   return w.endTransmission() == 0;
 }
 
-// Restarts a screen that was unplugged, then draws it.
-// shortcut: no bus (OLED 2) = assumed present, so it is only started at boot; replug needs EN.
-void refresh(int n, U8G2 &d, TwoWire *w, const char *subtitle, int pct) {
-  bool ok = !w || present(*w);
-  if (ok && !shown[n]) { d.begin(); splash(d, subtitle); }
-  shown[n] = ok;
-  if (ok) n ? drawSensors(pct) : drawSystem(pct);
+// Starts any screen that just appeared (animating new ones together), then draws both.
+// shortcut: OLED 2 (software I2C) is assumed present, so it is only started at boot; replug needs EN.
+void refresh(int pct) {
+  bool ok[2] = {present(Wire), true};
+  bool fresh[2] = {ok[0] && !shown[0], ok[1] && !shown[1]};
+  if (fresh[0]) oled.begin();
+  if (fresh[1]) oled2.begin();
+  if (fresh[0] || fresh[1]) splash(fresh[0], fresh[1]);
+  shown[0] = ok[0];
+  shown[1] = ok[1];
+  if (ok[0]) drawSystem(pct);
+  if (ok[1]) drawSensors(pct);
 }
 
 void setup() {
@@ -281,8 +312,7 @@ void loop() {
   unsigned long t = millis();
   if (t >= nextDraw) {
     nextDraw = t + 100;
-    refresh(0, oled, &Wire, "SYSTEM", pct);
-    refresh(1, oled2, nullptr, "SENSORS", pct);
+    refresh(pct);
   }
   if (t >= nextLog) {
     nextLog = t + 500;
