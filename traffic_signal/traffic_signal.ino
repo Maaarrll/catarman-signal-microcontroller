@@ -7,22 +7,26 @@ U8G2_SSD1306_128X64_NONAME_F_SW_I2C oled2(U8G2_R0, /*clock=*/19, /*data=*/23, U8
 
 // Each ECHO goes through its own 1k/2k divider
 const int TRIG[] = {5, 33}, ECHO[] = {18, 32}, WATER = 34;
-const int SHOW_CM = 50, CAR_CM = 10, FLOOD_PCT = 80, FLOOD_CLEAR_PCT = 60;
+const int SHOW_CM = 50, CAR_CM = 10;
 // shortcut: 700 = the highest dip seen so far, recalibrate in the final cup
 const int WET = 150, FULL = 700;
 
 // Roads: 0 = N-S (NW + SE lamps, Sonic 1), 1 = E-W (NE + SW lamps, Sonic 2). Lamp pins: red, yellow, green.
 const int LAMP[2][3] = {{27, 26, 25}, {13, 12, 14}};
-const unsigned long GREEN_MIN = 5000, GREEN_MAX = 10000, YELLOW_MS = 2000, RED_MS = 2000, NEVER = 0xFFFFFFFF;
+// Timings from the build-guide artifact: 10 s green max, 3 s yellow, 2 s all-red,
+// flood = 5 s wet to enter Flashing Amber, 30 s dry to leave it.
+const unsigned long GREEN_MAX = 10000, GAP_MS = 3000, YELLOW_MS = 3000, RED_MS = 2000;
+const unsigned long FLOOD_IN_MS = 5000, FLOOD_OUT_MS = 30000;
 
-// How long the green road may stay green
-constexpr unsigned long greenLimit(bool ownCar, bool otherCar) {
-  return otherCar && !ownCar ? GREEN_MIN : ownCar && !otherCar ? NEVER : GREEN_MAX;
+// L2 presence with gap-out: green ends 3 s after the green road's last car, never past 10 s.
+// lastCarMs = ms into the green when that road last saw a car (0 = none yet). A failed sonic drops to L3 fixed timer.
+constexpr unsigned long gapOutEnd(unsigned long lastCarMs, bool faulted) {
+  return faulted || lastCarMs + GAP_MS > GREEN_MAX ? GREEN_MAX : lastCarMs + GAP_MS;
 }
-static_assert(greenLimit(false, true) == GREEN_MIN, "a lone waiting car gets a quick change");
-static_assert(greenLimit(true, false) == NEVER, "nobody waiting: hold the green");
-static_assert(greenLimit(true, true) == GREEN_MAX, "cars on both roads take turns");
-static_assert(greenLimit(false, false) == GREEN_MAX, "empty roads keep cycling");
+static_assert(gapOutEnd(0, false) == 3000, "no car on the green road: gap out after 3 s");
+static_assert(gapOutEnd(5000, false) == 8000, "each car pushes the end 3 s past it");
+static_assert(gapOutEnd(9000, false) == GREEN_MAX, "never longer than 10 s");
+static_assert(gapOutEnd(0, true) == GREEN_MAX, "sensor fault: fixed 10 s timer");
 
 enum State { ALL_RED, GREEN, YELLOW, FLOOD };
 const char *STATE_NAME[] = {"ALL_RED", "GREEN", "YELLOW", "FLOOD"};
@@ -31,7 +35,7 @@ unsigned long stateStart = 0;
 int cycles = 0;  // completed green phases, shown on OLED 1
 
 bool car[2] = {false, false}, flooded = false;
-unsigned long lastCar[2] = {0, 0}, lastEcho[2] = {0, 0}, floodSince = 0;
+unsigned long lastCar[2] = {0, 0}, lastEcho[2] = {0, 0}, wetSince = 0, drySince = 0;
 
 float hist[2][3] = {{-1, -1, -1}, {-1, -1, -1}};  // last three readings, -1 = no echo
 float dist[2] = {-1, -1};
@@ -39,13 +43,19 @@ int water = 0, turn = 0, hi = 0;
 bool shown[2] = {false, false};
 unsigned long nextLog = 0, nextDraw = 0;
 
-// A sensor that stops replying counts as a waiting car, so its road can never be starved of green
+// A sensor that stops replying puts the signal on the L3 fixed timer
 bool fault(int i) { return millis() - lastEcho[i] > 3000; }
-bool waiting(int i) { return car[i] || fault(i); }
+int level() { return state == FLOOD ? 4 : fault(0) || fault(1) ? 3 : 2; }
 
-// 0 red, 1 yellow, 2 green, -1 dark. Only `road` can ever be non-red.
+// When the current green ends, in ms after it started
+unsigned long greenEnd() {
+  unsigned long seen = lastCar[road] > stateStart ? lastCar[road] - stateStart : 0;
+  return gapOutEnd(seen, fault(0) || fault(1));
+}
+
+// 0 red, 1 yellow, 2 green, -1 dark. Only `road` can ever be non-red; flood flashes amber on both.
 int colorOf(int r) {
-  if (state == FLOOD) return (millis() - stateStart) / 500 % 2 ? -1 : 0;
+  if (state == FLOOD) return (millis() - stateStart) / 500 % 2 ? -1 : 1;
   if (r != road) return 0;
   return state == GREEN ? 2 : state == YELLOW ? 1 : 0;
 }
@@ -66,13 +76,14 @@ void go(int next) {
 }
 
 void runSignal() {
+  if (flooded && state != FLOOD) go(FLOOD);  // L4 overrides everything at once
   unsigned long ms = millis() - stateStart;
   switch (state) {
     case ALL_RED:
-      if (ms >= RED_MS) go(flooded ? FLOOD : GREEN);
+      if (ms >= RED_MS) go(GREEN);
       break;
     case GREEN:
-      if (flooded || ms >= greenLimit(car[road], waiting(!road))) go(YELLOW);
+      if (ms >= greenEnd()) go(YELLOW);
       break;
     case YELLOW:
       if (ms >= YELLOW_MS) {
@@ -87,10 +98,12 @@ void runSignal() {
   setLamps();
 }
 
-void checkFlood(int pct) {  // must stay high for 2 s; clears at a lower level so it can't flicker
-  if (pct < FLOOD_PCT) floodSince = millis();
-  if (millis() - floodSince > 2000) flooded = true;
-  else if (pct < FLOOD_CLEAR_PCT) flooded = false;
+void checkFlood(bool wet) {  // 5 s wet enters the flood mode, 30 s dry leaves it
+  unsigned long now = millis();
+  if (wet) drySince = now;
+  else wetSince = now;
+  if (!flooded && now - wetSince >= FLOOD_IN_MS) flooded = true;
+  if (flooded && now - drySince >= FLOOD_OUT_MS) flooded = false;
 }
 
 float median(const float *h) {  // rejects a single bad echo
@@ -159,15 +172,14 @@ void drawSystem(int pct) {
   if (pct == 0) strcpy(s, "DRY");
   else snprintf(s, sizeof s, "%d%%", pct);
   tile(2, "WATER", flooded ? "FLOOD" : s, flooded);
-  const char *sig = state == FLOOD ? "RED!" : state == GREEN ? "GO" : state == YELLOW ? "SLOW" : "STOP";
-  tile(3, "SIGNAL", sig, state == FLOOD);
+  const char *MODE[] = {"", "", "L2 SNS", "L3 FIX", "L4 FLD"};
+  tile(3, "MODE", MODE[level()], level() != 2);
 
   miniLight(0, "N-S", colorOf(0));
   miniLight(52, "E-W", colorOf(1));
   unsigned long ms = millis() - stateStart;
-  unsigned long limit = state == GREEN ? greenLimit(car[road], waiting(!road)) : state == YELLOW ? YELLOW_MS : RED_MS;
+  unsigned long limit = state == GREEN ? greenEnd() : state == YELLOW ? YELLOW_MS : RED_MS;
   if (state == FLOOD) strcpy(s, "--");
-  else if (limit == NEVER) strcpy(s, "HOLD");
   else snprintf(s, sizeof s, "%lus", ms < limit ? (limit - ms + 999) / 1000 : 0);
   right(oled, s, 128, 43);
 
@@ -227,24 +239,38 @@ void drawSensors(int pct) {
 }
 
 // One frame of the start-up animation: a light goes red, yellow, green, the name types itself, and a car drives off
-void splashFrame(U8G2 &d, const char *subtitle, int f) {
-  const char *NAME = "CATARMAN";
+// typed = draw only the first n characters of s, centred on x 74
+void typed(U8G2 &d, const char *s, int n, int y) {
   char buf[24];
+  snprintf(buf, sizeof buf, "%.*s", constrain(n, 0, (int)strlen(s)), s);
+  d.drawStr(74 - d.getStrWidth(s) / 2, y, buf);
+}
+
+// team = a line typed above the name (the big OLED shows the team), or nullptr
+void splashFrame(U8G2 &d, const char *subtitle, int f, const char *team) {
   d.clearBuffer();
   d.drawRFrame(4, 4, 16, 40, 4);
   for (int i = 0; i < 3; i++)
     if (i == min(f / 5, 2)) d.drawDisc(12, 12 + i * 12, 4);
     else d.drawCircle(12, 12 + i * 12, 4);
 
-  d.setFont(u8g2_font_helvB12_tr);
-  int x = 74 - d.getStrWidth(NAME) / 2;
-  snprintf(buf, sizeof buf, "%.*s", constrain(f - 8, 0, 8), NAME);
-  d.drawStr(x, 26, buf);
-  int line = constrain((f - 16) * 8, 0, 84);
-  d.drawHLine(74 - line / 2, 31, line);
-  d.setFont(u8g2_font_5x7_tr);
-  snprintf(buf, sizeof buf, "%.*s", constrain(f - 18, 0, (int)strlen(subtitle)), subtitle);
-  d.drawStr(74 - d.getStrWidth(subtitle) / 2, 43, buf);
+  if (team) {  // "Team MaPhangHee" then "Catarman", one letter per frame
+    d.setFont(u8g2_font_helvB08_tr);
+    typed(d, team, f - 4, 13);
+    d.setFont(u8g2_font_helvB12_tr);
+    typed(d, "Catarman", f - 4 - (int)strlen(team), 30);
+    int line = constrain((f - 26) * 8, 0, 84);
+    d.drawHLine(74 - line / 2, 34, line);
+    d.setFont(u8g2_font_5x7_tr);
+    typed(d, subtitle, f - 28, 45);
+  } else {
+    d.setFont(u8g2_font_helvB12_tr);
+    typed(d, "CATARMAN", f - 8, 26);
+    int line = constrain((f - 16) * 8, 0, 84);
+    d.drawHLine(74 - line / 2, 31, line);
+    d.setFont(u8g2_font_5x7_tr);
+    typed(d, subtitle, f - 18, 43);
+  }
 
   d.drawHLine(0, 62, 128);  // road
   if (f >= 10) carIcon(d, (f - 10) * 5, 52);  // starts at x 0: U8g2 coordinates cannot be negative
@@ -256,8 +282,8 @@ void splashFrame(U8G2 &d, const char *subtitle, int f) {
 void splash(bool one, bool two) {
   unsigned long t0 = millis();
   for (int f = 0; f <= 40; f = (millis() - t0) / 50) {
-    if (one) splashFrame(oled, "SYSTEM", f);
-    if (two) splashFrame(oled2, "SENSORS", f);
+    if (one) splashFrame(oled, "SYSTEM", f, "Team MaPhangHee");
+    if (two) splashFrame(oled2, "SENSORS", f, nullptr);
     delay(10);
   }
   delay(400);
@@ -279,17 +305,19 @@ void drawIdle(U8G2 &d, int n) {
     if (i == c) d.drawDisc(12, 12 + i * 12, 4);
     else d.drawCircle(12, 12 + i * 12, 4);
 
+  d.setFont(u8g2_font_helvB08_tr);
+  center(d, "Team MaPhangHee", 74, 13);
   d.setFont(u8g2_font_helvB12_tr);
-  center(d, "CATARMAN", 74, 26);
-  d.drawHLine(32, 31, 84);
+  center(d, "Catarman", 74, 30);
+  d.drawHLine(32, 34, 84);
   d.setFont(u8g2_font_5x7_tr);
-  center(d, MSG[(t / 3000 + n) % 4], 74, 42);
+  center(d, MSG[(t / 3000 + n) % 4], 74, 43);
 
   d.drawHLine(0, 62, 128);  // road, with lane marks sliding past while the car moves
   for (int x = 128 - carX[n] * 2 % 16; x > 0; x -= 16) d.drawHLine(x, 63, 6);
   if (c != 0) carX[n] = (carX[n] + 3) % 140;  // stop on red
   carIcon(d, carX[n], 52);
-  if (c != 0 && t / 400 % 8 == 0) d.drawStr(min(carX[n], 100), 50, "BEEP!");
+  if (c != 0 && t / 400 % 8 == 0) d.drawStr(min(carX[n], 100), 51, "BEEP!");
   d.sendBuffer();
 }
 
@@ -330,7 +358,7 @@ void setup() {
   delay(300);
   Serial.println("\nTraffic signal starting...");
   Wire.begin(21, 22);
-  stateStart = floodSince = millis();
+  stateStart = wetSince = drySince = millis();
 }
 
 void loop() {
@@ -340,7 +368,7 @@ void loop() {
   if (!turn) hi = (hi + 1) % 3;
   water = (water * 7 + analogRead(WATER)) / 8;
   int pct = water < WET ? 0 : constrain(water * 100 / FULL, 0, 100);
-  checkFlood(pct);
+  checkFlood(pct > 0);
 
   unsigned long t = millis();
   if (t >= nextDraw) {

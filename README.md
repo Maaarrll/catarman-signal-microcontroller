@@ -94,17 +94,15 @@ USB-C points right, away from column 1. The other ESP32 pin row hangs off the bo
 
 ## How the sensors control the lights
 
-Sonic 1 watches the N-S road and Sonic 2 watches the E-W road. A car is anything within 10 cm.
+Sonic 1 watches the N-S road and Sonic 2 watches the E-W road. A car is anything within 10 cm. The rules follow the team's build-guide artifact.
 
-| Situation | Green light |
-|---|---|
-| A car waits only on the red road | Changes after at least 5 seconds of green |
-| A car is only on the green road | Stays green |
-| Cars on both roads, or none | Changes after 10 seconds |
-| A sonic stops replying | Treated as a waiting car |
-| Water at 80% or more for 2 seconds | All lights flash red until it drops below 60% |
+| Mode | When | What the lights do |
+|---|---|---|
+| L2 presence | Both sonics working | Green ends 3 seconds after the last car on the green road (gap-out), and never lasts more than 10 seconds |
+| L3 fixed timer | A sonic stops replying | Every green lasts 10 seconds |
+| L4 flood | Water touches the sensor for 5 seconds | All lights flash yellow (amber) until the sensor has been dry for 30 seconds |
 
-Every change goes through 2 seconds of yellow, then 2 seconds of all red.
+Every change goes through 3 seconds of yellow, then 2 seconds of all red. The OLEDs only show information; they do not change the lights.
 
 ## Known limits
 
