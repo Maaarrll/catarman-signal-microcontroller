@@ -26,7 +26,8 @@ Hold the breadboard with **row a nearest you** and column 1 on the left.
 - In one column, f-g-h-i-j are joined, and a-b-c-d-e are joined. The two halves are not joined.
 - Any hole on the named rail works. The printed rail numbers do not always line up, and some holes are covered by the ESP32.
 - The ESP32's row j side is 3V3 (column 30) to 5V (column 48), so column 36 = P32, 37 = P33, 38 = P25, 39 = P26, 40 = P27, 41 = P14, 42 = P12, 43 = GND, 44 = P13.
-- Its other row hangs off the board. Counting from the column-1 end: 3rd = P22, 6th = P21, 9th = P18, 10th = P5. Check the label under the board.
+- Its other row hangs off the board. Counting from the column-1 end: 2nd = P23, 3rd = P22, 6th = P21, 8th = P19, 9th = P18, 10th = P5. Check the label under the board.
+- Two OLEDs: OLED 1 (1.3" SH1106, system monitor) on P21/P22, OLED 2 (0.96" SSD1306, sensors) on SDA P23 / SCL P19 with VCC e24 and GND B-15. OLED 2 uses software I2C: after replugging it, press EN.
 
 ## Do not damage the ESP32
 
@@ -47,6 +48,7 @@ Hold the breadboard with **row a nearest you** and column 1 on the left.
 | A sonic says NO SIGNAL | Usually a loose VCC or GND wire. Sonic 1's wires have been loose before. |
 | SW red lamp is dark | Its LED was suspected broken, and a replacement is not confirmed. |
 | OLED is blank | The loaded program may not use it. Load `traffic_signal`. |
+| OLED 2 dark, or log says "OLED2 ok" while it is dark | P16/P17 do not work on this board. SDA/SCL were swapped once; the code now matches the wires. The screen itself works. |
 | Water reads wet when dry | Wipe the sensor, then check that its wires do not touch. |
 
 Resistor bands (5-band blue): 220 ohm = red red black black brown. 1k = brown black black brown brown. 2k = red black black brown brown. 100 ohm (brown black black black brown) looks like 1k: do not use it. Two 1k in a row make 2k.

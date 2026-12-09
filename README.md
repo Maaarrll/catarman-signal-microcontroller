@@ -4,7 +4,7 @@ ESP32 (38-pin) code for the Catarman traffic signal diorama.
 
 | Sketch | What it does |
 |---|---|
-| `traffic_signal/traffic_signal.ino` | Main program: runs the traffic lights and shows a system monitor on the OLED |
+| `traffic_signal/traffic_signal.ino` | Main program: runs the traffic lights and shows a system monitor on two OLEDs |
 | `lamp_test.ino` | Lights each lamp one at a time to check the wiring |
 
 Needs the ESP32 board package and the **U8g2** library. Board: **ESP32 Dev Module**. Serial Monitor: **115200** baud.
@@ -17,7 +17,8 @@ Needs the ESP32 board package and the **U8g2** library. Board: **ESP32 Dev Modul
 | NE + SW lamps: green / yellow / red | 14 / 12 / 13 |
 | Sonic 1 (HC-SR04): TRIG / ECHO | 5 / 18 |
 | Sonic 2 (HC-SR04): TRIG / ECHO | 33 / 32 |
-| OLED (SSD1306, 128x64): SDA / SCL | 21 / 22 |
+| OLED 1, system monitor (1.3" SH1106, 128x64): SDA / SCL | 21 / 22 |
+| OLED 2, sensors (0.96" SSD1306, 128x64): SDA / SCL | 23 / 19 |
 | Water level sensor | 34 |
 
 - Each lamp LED needs its own **220 ohm** resistor.
@@ -84,7 +85,27 @@ USB-C points right, away from column 1. The other ESP32 pin row hangs off the bo
 | S | g34 | SDA | ESP32 pin P21 |
 | | | SCL | ESP32 pin P22 |
 
+| OLED 2 pin | Cell |
+|---|---|
+| VCC | e24 (3.3 V) |
+| GND | Far blue (B-15) |
+| SDA | ESP32 pin P23 (2nd on the hanging row) |
+| SCL (may say SCK) | ESP32 pin P19 (8th on the hanging row) |
+
+## How the sensors control the lights
+
+Sonic 1 watches the N-S road and Sonic 2 watches the E-W road. A car is anything within 10 cm.
+
+| Situation | Green light |
+|---|---|
+| A car waits only on the red road | Changes after at least 5 seconds of green |
+| A car is only on the green road | Stays green |
+| Cars on both roads, or none | Changes after 10 seconds |
+| A sonic stops replying | Treated as a waiting car |
+| Water at 80% or more for 2 seconds | All lights flash red until it drops below 60% |
+
+Every change goes through 2 seconds of yellow, then 2 seconds of all red.
+
 ## Known limits
 
-- The lights run on a fixed timer. The sensors do not control them yet.
 - The water percentage is a rough estimate until it is calibrated in the final cup.

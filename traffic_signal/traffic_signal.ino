@@ -1,56 +1,96 @@
-// Catarman INT-01: traffic signal with an OLED status screen, two HC-SR04s and a water sensor
+// Catarman INT-01: sensor-controlled traffic signal with an OLED status screen, two HC-SR04s and a water sensor
 #include <Wire.h>
 #include <U8g2lib.h>
-U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE, 22, 21);
+U8G2_SH1106_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE, 22, 21);  // OLED 1: traffic, 1.3" SH1106
+// OLED 2: sensors. Software I2C: it answered on Wire1 but stayed dark. Pins not 16/17: on some boards they are PSRAM.
+U8G2_SSD1306_128X64_NONAME_F_SW_I2C oled2(U8G2_R0, /*clock=*/19, /*data=*/23, U8X8_PIN_NONE);
 
 // Each ECHO goes through its own 1k/2k divider
 const int TRIG[] = {5, 33}, ECHO[] = {18, 32}, WATER = 34;
-const int SHOW_CM = 50, FLOOD_PCT = 80;
+const int SHOW_CM = 50, CAR_CM = 10, FLOOD_PCT = 80, FLOOD_CLEAR_PCT = 60;
 // shortcut: 700 = the highest dip seen so far, recalibrate in the final cup
 const int WET = 150, FULL = 700;
 
-// Signal cycle. Colours: 0 red, 1 yellow, 2 green. The two roads are never both non-red.
-const int NS[] = {27, 26, 25}, EW[] = {13, 12, 14};
-struct Phase { int color[2]; unsigned long ms; };  // color = {N-S, E-W}
-const Phase PHASES[] = {{{0, 0}, 2000}, {{2, 0}, 6000}, {{1, 0}, 2000}, {{0, 0}, 2000}, {{0, 2}, 6000}, {{0, 1}, 2000}};
-const int NPHASES = sizeof PHASES / sizeof PHASES[0];
-int phase = 0;
-unsigned long phaseStart = 0;
+// Roads: 0 = N-S (NW + SE lamps, Sonic 1), 1 = E-W (NE + SW lamps, Sonic 2). Lamp pins: red, yellow, green.
+const int LAMP[2][3] = {{27, 26, 25}, {13, 12, 14}};
+const unsigned long GREEN_MIN = 5000, GREEN_MAX = 10000, YELLOW_MS = 2000, RED_MS = 2000, NEVER = 0xFFFFFFFF;
+
+// How long the green road may stay green
+constexpr unsigned long greenLimit(bool ownCar, bool otherCar) {
+  return otherCar && !ownCar ? GREEN_MIN : ownCar && !otherCar ? NEVER : GREEN_MAX;
+}
+static_assert(greenLimit(false, true) == GREEN_MIN, "a lone waiting car gets a quick change");
+static_assert(greenLimit(true, false) == NEVER, "nobody waiting: hold the green");
+static_assert(greenLimit(true, true) == GREEN_MAX, "cars on both roads take turns");
+static_assert(greenLimit(false, false) == GREEN_MAX, "empty roads keep cycling");
+
+enum State { ALL_RED, GREEN, YELLOW, FLOOD };
+const char *STATE_NAME[] = {"ALL_RED", "GREEN", "YELLOW", "FLOOD"};
+int state = ALL_RED, road = 0;  // road = the one that has, or is about to get, the green
+unsigned long stateStart = 0;
+int cycles = 0;  // completed green phases, shown on OLED 1
+
+bool car[2] = {false, false}, flooded = false;
+unsigned long lastCar[2] = {0, 0}, lastEcho[2] = {0, 0}, floodSince = 0;
 
 float hist[2][3] = {{-1, -1, -1}, {-1, -1, -1}};  // last three readings, -1 = no echo
 float dist[2] = {-1, -1};
 int water = 0, turn = 0, hi = 0;
-bool shown = false;
+bool shown[2] = {false, false};
 unsigned long nextLog = 0, nextDraw = 0;
 
+// A sensor that stops replying counts as a waiting car, so its road can never be starved of green
+bool fault(int i) { return millis() - lastEcho[i] > 3000; }
+bool waiting(int i) { return car[i] || fault(i); }
+
+// 0 red, 1 yellow, 2 green, -1 dark. Only `road` can ever be non-red.
+int colorOf(int r) {
+  if (state == FLOOD) return (millis() - stateStart) / 500 % 2 ? -1 : 0;
+  if (r != road) return 0;
+  return state == GREEN ? 2 : state == YELLOW ? 1 : 0;
+}
+
 void setLamps() {
-  const Phase &p = PHASES[phase];
-  for (int c = 0; c < 3; c++) {
-    if (c != p.color[0]) digitalWrite(NS[c], LOW);
-    if (c != p.color[1]) digitalWrite(EW[c], LOW);
-  }
-  digitalWrite(NS[p.color[0]], HIGH);
-  digitalWrite(EW[p.color[1]], HIGH);
+  int want[] = {colorOf(0), colorOf(1)};
+  for (int on = 0; on < 2; on++)  // everything off first, then on
+    for (int r = 0; r < 2; r++)
+      for (int c = 0; c < 3; c++)
+        if ((c == want[r]) == on) digitalWrite(LAMP[r][c], on);
+}
+
+void go(int next) {
+  state = next;
+  if (next == GREEN) cycles++;
+  stateStart = millis();
+  Serial.printf("STATE %s road=%s car1=%d car2=%d\n", STATE_NAME[state], road ? "E-W" : "N-S", car[0], car[1]);
 }
 
 void runSignal() {
-  if (millis() - phaseStart < PHASES[phase].ms) return;
-  phase = (phase + 1) % NPHASES;
-  phaseStart = millis();
+  unsigned long ms = millis() - stateStart;
+  switch (state) {
+    case ALL_RED:
+      if (ms >= RED_MS) go(flooded ? FLOOD : GREEN);
+      break;
+    case GREEN:
+      if (flooded || ms >= greenLimit(car[road], waiting(!road))) go(YELLOW);
+      break;
+    case YELLOW:
+      if (ms >= YELLOW_MS) {
+        road = !road;
+        go(ALL_RED);
+      }
+      break;
+    case FLOOD:
+      if (!flooded) go(ALL_RED);
+      break;
+  }
   setLamps();
-  Serial.printf("PHASE %d ns=%d ew=%d\n", phase, PHASES[phase].color[0], PHASES[phase].color[1]);
 }
 
-// Seconds until this road's light changes colour
-int secondsLeft(int road) {
-  unsigned long used = millis() - phaseStart, ms = PHASES[phase].ms;
-  ms = used < ms ? ms - used : 0;
-  for (int i = 1; i < NPHASES; i++) {
-    const Phase &p = PHASES[(phase + i) % NPHASES];
-    if (p.color[road] != PHASES[phase].color[road]) break;
-    ms += p.ms;
-  }
-  return (ms + 999) / 1000;
+void checkFlood(int pct) {  // must stay high for 2 s; clears at a lower level so it can't flicker
+  if (pct < FLOOD_PCT) floodSince = millis();
+  if (millis() - floodSince > 2000) flooded = true;
+  else if (pct < FLOOD_CLEAR_PCT) flooded = false;
 }
 
 float median(const float *h) {  // rejects a single bad echo
@@ -64,57 +104,151 @@ void readSensor(int i) {
   unsigned long us = pulseIn(ECHO[i], HIGH, 30000);
   hist[i][hi] = us > 115 ? us * 0.0343 / 2 : -1;
   dist[i] = median(hist[i]);
+  unsigned long now = millis();
+  if (dist[i] >= 0) lastEcho[i] = now;
+  if (dist[i] >= 0 && dist[i] <= CAR_CM) lastCar[i] = now, car[i] = true;
+  else if (now - lastCar[i] > 1000) car[i] = false;  // ride out short dropouts
 }
 
-void right(const char *s, int x, int y) { oled.drawStr(x - oled.getStrWidth(s), y, s); }
-void center(const char *s, int x, int y) { oled.drawStr(x - oled.getStrWidth(s) / 2, y, s); }
+void right(U8G2 &d, const char *s, int x, int y) { d.drawStr(x - d.getStrWidth(s), y, s); }
+void center(U8G2 &d, const char *s, int x, int y) { d.drawStr(x - d.getStrWidth(s) / 2, y, s); }
 
-void row(int i, const char *label, const char *value) {
-  int y = 19 + i * 9;
-  oled.drawStr(0, y, label);
-  right(value, 128, y);
+void header(U8G2 &d, const char *title) {
+  d.clearBuffer();
+  d.setFont(u8g2_font_5x7_tr);
+  d.drawBox(0, 0, 128, 10);
+  d.setDrawColor(0);
+  d.drawStr(2, 8, title);
+  right(d, flooded ? "ALERT" : fault(0) || fault(1) ? "CHECK" : "OK", 126, 8);
+  d.setDrawColor(1);
 }
 
-void draw(int pct) {
-  const char *STATE[] = {"RED", "YELLOW", "GREEN"};
-  bool flood = pct >= FLOOD_PCT, fault = dist[0] < 0 || dist[1] < 0;
-  char s[24];
-  oled.clearBuffer();
-  oled.setFont(u8g2_font_5x7_tr);
-  oled.drawBox(0, 0, 128, 10);
-  oled.setDrawColor(0);
-  oled.drawStr(2, 8, "SYSTEM MONITOR");
-  right(flood ? "ALERT" : fault ? "CHECK" : "OK", 126, 8);
+bool blink() { return millis() / 400 % 2; }
+
+// One health tile; a problem tile flashes inverted
+void tile(int i, const char *label, const char *value, bool bad) {
+  int x = i * 32;
+  bool fill = bad && blink();
+  if (fill) oled.drawRBox(x, 12, 31, 21, 3);
+  else oled.drawRFrame(x, 12, 31, 21, 3);
+  oled.setDrawColor(!fill);
+  center(oled, label, x + 15, 20);
+  center(oled, value, x + 15, 30);
   oled.setDrawColor(1);
+}
 
-  for (int r = 0; r < 2; r++) {
-    snprintf(s, sizeof s, "%s %2ds", STATE[PHASES[phase].color[r]], secondsLeft(r));
-    row(r, r ? "E-W LIGHT" : "N-S LIGHT", s);
+void miniLight(int x, const char *name, int c) {  // red, yellow, green dots in a row
+  oled.drawStr(x, 43, name);
+  for (int i = 0; i < 3; i++)
+    if (i == c) oled.drawDisc(x + 22 + i * 8, 40, 3);
+    else oled.drawCircle(x + 22 + i * 8, 40, 3);
+}
+
+void drawSystem(int pct) {
+  char s[24];
+  header(oled, "SYSTEM MONITOR");
+  if (blink()) {  // heartbeat: the program is alive
+    oled.setDrawColor(0);
+    oled.drawDisc(82, 4, 2);
+    oled.drawDisc(86, 4, 2);
+    oled.drawTriangle(80, 5, 89, 5, 84, 9);
+    oled.setDrawColor(1);
   }
-  for (int i = 0; i < 2; i++) {
-    if (dist[i] < 0) strcpy(s, "NO SIGNAL");
-    else if (dist[i] > SHOW_CM) strcpy(s, "CLEAR");
-    else snprintf(s, sizeof s, "%.0f cm", dist[i]);
-    row(2 + i, i ? "SONIC 2" : "SONIC 1", s);
-  }
+
+  for (int i = 0; i < 2; i++) tile(i, i ? "SON 2" : "SON 1", fault(i) ? "ERR" : car[i] ? "CAR" : "OK", fault(i));
   if (pct == 0) strcpy(s, "DRY");
-  else snprintf(s, sizeof s, "%s%d%%", flood ? "HIGH " : "", pct);
-  row(4, "WATER", s);
+  else snprintf(s, sizeof s, "%d%%", pct);
+  tile(2, "WATER", flooded ? "FLOOD" : s, flooded);
+  const char *sig = state == FLOOD ? "RED!" : state == GREEN ? "GO" : state == YELLOW ? "SLOW" : "STOP";
+  tile(3, "SIGNAL", sig, state == FLOOD);
+
+  miniLight(0, "N-S", colorOf(0));
+  miniLight(52, "E-W", colorOf(1));
+  unsigned long ms = millis() - stateStart;
+  unsigned long limit = state == GREEN ? greenLimit(car[road], waiting(!road)) : state == YELLOW ? YELLOW_MS : RED_MS;
+  if (state == FLOOD) strcpy(s, "--");
+  else if (limit == NEVER) strcpy(s, "HOLD");
+  else snprintf(s, sizeof s, "%lus", ms < limit ? (limit - ms + 999) / 1000 : 0);
+  right(oled, s, 128, 43);
+
+  oled.drawHLine(0, 47, 128);
+  snprintf(s, sizeof s, "CHIP %.0fC", temperatureRead());
+  oled.drawStr(0, 55, s);
+  snprintf(s, sizeof s, "RAM %uK", ESP.getFreeHeap() / 1024);
+  right(oled, s, 128, 55);
   unsigned long up = millis() / 1000;
-  snprintf(s, sizeof s, "%02lu:%02lu:%02lu", up / 3600, up / 60 % 60, up % 60);
-  row(5, "UPTIME", s);
+  snprintf(s, sizeof s, "UP %02lu:%02lu:%02lu", up / 3600, up / 60 % 60, up % 60);
+  oled.drawStr(0, 63, s);
+  snprintf(s, sizeof s, "CYCLE %d", cycles);
+  right(oled, s, 128, 63);
   oled.sendBuffer();
 }
 
-void splash() {
-  oled.clearBuffer();
-  oled.setFont(u8g2_font_helvB14_tr);
-  center("CATARMAN", 64, 30);
-  oled.drawHLine(24, 37, 80);
-  oled.setFont(u8g2_font_5x7_tr);
-  center("SYSTEM MONITOR", 64, 50);
-  oled.sendBuffer();
+void carIcon(U8G2 &d, int x, int y) {  // y = top
+  d.drawBox(x + 3, y, 7, 3);
+  d.drawRBox(x, y + 3, 14, 5, 1);
+  d.drawDisc(x + 3, y + 8, 1);
+  d.drawDisc(x + 10, y + 8, 1);
+}
+
+void drawSensors(int pct) {
+  char s[24];
+  header(oled2, "SENSORS");
+  for (int i = 0; i < 2; i++) {
+    int y = 14 + i * 14;  // top of the row
+    oled2.drawStr(0, y + 7, i ? "E-W" : "N-S");
+    oled2.drawFrame(18, y, 56, 9);  // fuller bar = closer object
+    bool seen = !fault(i) && dist[i] >= 0 && dist[i] <= SHOW_CM;
+    if (seen) oled2.drawBox(20, y + 2, (SHOW_CM - dist[i]) * 52 / SHOW_CM, 5);
+    if (fault(i)) strcpy(s, "ERR");
+    else if (!seen) strcpy(s, "--");
+    else snprintf(s, sizeof s, "%.0fcm", dist[i]);
+    if (car[i] && !fault(i)) carIcon(oled2, 82, y);
+    else right(oled2, s, 98, y + 7);
+  }
+
+  // Water cup that fills up; it blinks when the road is flooded
+  oled2.drawLine(104, 14, 107, 60);
+  oled2.drawLine(124, 14, 121, 60);
+  oled2.drawHLine(107, 60, 15);
+  int h = pct * 44 / 100;
+  if (h && !(flooded && !blink())) oled2.drawBox(107, 60 - h, 15, h);
+
+  oled2.setFont(u8g2_font_helvB10_tr);
+  if (pct == 0) strcpy(s, "DRY");
+  else snprintf(s, sizeof s, "%d%%", pct);
+  oled2.drawStr(0, 54, flooded ? "FLOOD" : "WATER");
+  right(oled2, s, 98, 54);
+  oled2.setFont(u8g2_font_5x7_tr);
+  unsigned long up = millis() / 1000;
+  snprintf(s, sizeof s, "UP %02lu:%02lu:%02lu", up / 3600, up / 60 % 60, up % 60);
+  oled2.drawStr(0, 63, s);
+  oled2.sendBuffer();
+}
+
+void splash(U8G2 &d, const char *subtitle) {
+  d.clearBuffer();
+  d.setFont(u8g2_font_helvB14_tr);
+  center(d, "CATARMAN", 64, 30);
+  d.drawHLine(24, 37, 80);
+  d.setFont(u8g2_font_5x7_tr);
+  center(d, subtitle, 64, 50);
+  d.sendBuffer();
   delay(1500);
+}
+
+bool present(TwoWire &w) {
+  w.beginTransmission(0x3C);
+  return w.endTransmission() == 0;
+}
+
+// Restarts a screen that was unplugged, then draws it.
+// shortcut: no bus (OLED 2) = assumed present, so it is only started at boot; replug needs EN.
+void refresh(int n, U8G2 &d, TwoWire *w, const char *subtitle, int pct) {
+  bool ok = !w || present(*w);
+  if (ok && !shown[n]) { d.begin(); splash(d, subtitle); }
+  shown[n] = ok;
+  if (ok) n ? drawSensors(pct) : drawSystem(pct);
 }
 
 void setup() {
@@ -125,14 +259,14 @@ void setup() {
     pinMode(ECHO[i], INPUT);
   }
   for (int c = 0; c < 3; c++) {
-    pinMode(NS[c], OUTPUT);
-    pinMode(EW[c], OUTPUT);
+    pinMode(LAMP[0][c], OUTPUT);
+    pinMode(LAMP[1][c], OUTPUT);
   }
   setLamps();
   delay(300);
   Serial.println("\nTraffic signal starting...");
   Wire.begin(21, 22);
-  phaseStart = millis();
+  stateStart = floodSince = millis();
 }
 
 void loop() {
@@ -142,19 +276,18 @@ void loop() {
   if (!turn) hi = (hi + 1) % 3;
   water = (water * 7 + analogRead(WATER)) / 8;
   int pct = water < WET ? 0 : constrain(water * 100 / FULL, 0, 100);
+  checkFlood(pct);
 
   unsigned long t = millis();
   if (t >= nextDraw) {
     nextDraw = t + 100;
-    Wire.beginTransmission(0x3C);
-    bool ok = Wire.endTransmission() == 0;
-    if (ok && !shown) { oled.begin(); splash(); }  // also restarts a screen that was unplugged
-    shown = ok;
-    if (ok) draw(pct);
+    refresh(0, oled, &Wire, "SYSTEM", pct);
+    refresh(1, oled2, nullptr, "SENSORS", pct);
   }
   if (t >= nextLog) {
     nextLog = t + 500;
-    Serial.printf("OLED %s | S1 %.0f | S2 %.0f | water %d (%d%%)\n", shown ? "ok" : "MISSING", dist[0], dist[1], water, pct);
+    Serial.printf("OLED1 %s | OLED2 %s | S1 %.0f | S2 %.0f | water %d (%d%%)\n", shown[0] ? "ok" : "MISSING",
+                  shown[1] ? "ok" : "MISSING", dist[0], dist[1], water, pct);
   }
   delay(40);
 }
